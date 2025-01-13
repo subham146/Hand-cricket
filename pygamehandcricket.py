@@ -123,11 +123,17 @@ class EndScreen:
     
     def determine_winner(self):
         if self.game.player_score > self.game.computer_score:
-            return "Player Wins!"
+            print(f"player score: {self.game.player_score}")
+            print(f"computer score: {self.game.computer_score}")
+            return f"Player Wins! Player Score: {self.game.player_score}"
         elif self.game.player_score < self.game.computer_score:
-            return "Computer Wins!"
+            print(f"player score: {self.game.player_score}")
+            print(f"computer score: {self.game.computer_score}")
+            return f"Computer Wins! Computer Score: {self.game.computer_score}"
         else:
-            return "It's a Draw!"
+            print(f"player score: {self.game.player_score}")
+            print(f"computer score: {self.game.computer_score}")
+            return f"It's a Draw! Player Score: {self.game.player_score}"
 
     def render(self):
         screen.fill(WHITE)
@@ -411,18 +417,30 @@ class BattingScreen(BaseScreen):
     def calculate_result(self):
         if self.game.player_number == self.game.computer_number:
             self.result_text = "Player is out!"
-            self.game.target_score = self.total_score + 1
+            self.game.computer_target_score = self.total_score + 1
             if not self.game.bowling_completed:
                 self.game.current_screen = self.game.bowling_screen
                 self.game.bowling_completed = True
             else:
                 self.game.player_score = self.total_score
-                self.game.current_screen = self.game.end_screen
+                print(f"user target score: {self.game.user_target_score}")
+                self.game.set_end_screen()
+        elif self.game.bowling_completed and self.total_score >= self.game.user_target_score:
+            self.game.player_score = self.total_score
+            print(f"computer target score: {self.game.user_target_score}")
+            self.game.set_end_screen()
         else:
             if self.game.player_number == 0:
                 self.total_score += self.game.computer_number
             else:
                 self.total_score += self.game.player_number
+
+        # Update the scores
+        if self.game.bowling_completed:
+            self.game.computer_score = self.total_score
+        else:
+            self.game.player_score = self.total_score
+                
 
         
 
@@ -451,17 +469,28 @@ class BowlingScreen(BaseScreen):
     def calculate_result(self):
         if self.game.player_number == self.game.computer_number:
             self.result_text = "Computer is out!"
+            self.game.user_target_score = self.total_score + 1
             if not self.game.batting_completed:
                 self.game.current_screen = self.game.batting_screen
                 self.game.batting_completed = True
             else:
                 self.game.computer_score = self.total_score
-                self.game.current_screen = self.game.end_screen
+                self.game.set_end_screen()
+        elif self.game.batting_completed and self.total_score >= self.game.computer_target_score:
+            self.game.computer_score = self.total_score
+            print(f"user target score: {self.game.computer_target_score}")
+            self.game.set_end_screen()
         else:
             if self.game.computer_number == 0:
                 self.total_score += self.game.player_number
             else:
                 self.total_score += self.game.computer_number
+
+        if self.game.batting_completed:
+            self.game.player_score = self.total_score
+        else:
+            self.game.computer_score = self.total_score
+
 
     def render(self):
         screen.fill(WHITE)
@@ -486,7 +515,8 @@ class Game:
         self.computer_number = ""
         self.player_score = 0
         self.computer_score = 0
-        self.target_score = 0
+        self.user_target_score = 0
+        self.computer_target_score = 0
         self.user_choice = None
         self.difficulty = None  # Initialize difficulty attribute
         self.menu_screen = MenuScreen(self)
@@ -499,9 +529,14 @@ class Game:
         self.batting_completed = False
         self.bowling_completed = False
         self.exit_confirmation_screen = ExitConfirmationScreen(self)
-        self.end_screen = EndScreen(self)  # Add End screen
+        self.end_screen = None  # Add End screen
         self.current_screen = self.menu_screen
         self.previous_screen = None
+
+
+    def set_end_screen(self):
+        self.end_screen = EndScreen(self)
+        self.current_screen = self.end_screen
 
     def handle_events(self):
         for event in pygame.event.get():
