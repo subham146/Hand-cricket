@@ -1,10 +1,3 @@
-"""Hand Cricket with match settings, persistent learning and a reproducible benchmark.
-
-Install with python -m pip install numpy pygame
-Play with python handcricket.py
-Simulate with python handcricket.py --benchmark --seed 42 --output results.json
-"""
-
 import argparse
 from collections import Counter
 from dataclasses import dataclass
