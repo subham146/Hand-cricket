@@ -1,48 +1,413 @@
-import pygame
+"""Hand Cricket with match settings, persistent learning and a reproducible benchmark.
+
+Install with python -m pip install numpy pygame
+Play with python handcricket.py
+Simulate with python handcricket.py --benchmark --seed 42 --output results.json
+"""
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
 import random
-from collections import defaultdict
+import sys
+import tempfile
+import warnings
+from zipfile import BadZipFile
+
 import numpy as np
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+import pygame
 
-# Q-table  parameters
-states = list(range(7))  # Possible states (0 to 6)
-actions = list(range(7))  # Possible actions (0 to 6)
-batting_q_table = np.zeros((len(states), len(actions)))  # Initialize Batting Q-table with zeros
-bowling_q_table = np.zeros((len(states), len(actions)))  # Initialize Bowling Q-table with zeros
-alpha = 0.1  # Learning rate
-gamma = 0.9  # Discount factor
-epsilon = 0.2  # Exploration rate
 
-# Initialize Pygame
-pygame.init()
 
-# Set the screen size
-display_info = pygame.display.Info()
-width, height = display_info.current_w, display_info.current_h
+LEVELS = ("Easy", "Medium", "Hard")
+ACTIONS = tuple(range(7))
+START = 7
+# Previous human number (or START), situation, computer action.
+Q_SHAPE = (8, 3, 7)
+ALPHA = 0.1
+GAMMA = 0.9
+INITIAL_EPSILON = 0.20
+MIN_EPSILON = 0.05
+DECAY = 0.999
+WICKET_VALUE = 10
+MATCH_BONUS = 10
 
-# Create the screen
-screen = pygame.display.set_mode((width, height))
 
-# Set the screen title
-pygame.display.set_caption("Hand Cricket")
+def situation(balls_left, wickets_left, runs_needed):
+    """Use a small number of contexts so the learner can revisit a state."""
+    if balls_left == 1 or (runs_needed is not None and runs_needed <= 6):
+        return 2  # Last ball, or the chase can finish in one hit.
+    if balls_left <= 6 or wickets_left == 1:
+        return 1  # Last over or last wicket.
+    return 0
 
-# Load the desired font from the system
-# Replace 'path/to/your/font.ttf' with the actual path to your font file
-try:
-    custom_font_path = 'Handcricket/resources/caramel.otf'
-    font = pygame.font.Font(custom_font_path, int(height * 0.09))
-    small_font = pygame.font.Font(custom_font_path, int(height * 0.07))
-    small_font2 = pygame.font.Font(custom_font_path, int(height * 0.065))
-    button_font = pygame.font.Font(custom_font_path, int(height * 0.06))
-    exit_font = pygame.font.Font(custom_font_path, int(height * 0.085))
-    print("Custom font loaded successfully")
-except FileNotFoundError:
-    print("Font file not found. Using default font.")
-    font = pygame.font.SysFont(None, int(height * 0.09))
-    small_font = pygame.font.SysFont(None, int(height * 0.07))
-    small_font2 = pygame.font.SysFont(None, int(height * 0.065))
-    button_font = pygame.font.SysFont(None, int(height * 0.06))
-    exit_font = pygame.font.SysFont(None, int(height * 0.085))
-    
+
+def ball_reward(computer_bats, runs, wicket, outcome=None):
+    """Positive means good for the computer. Outcome is from its perspective."""
+    batter_reward = -WICKET_VALUE if wicket else runs
+    value = batter_reward if computer_bats else -batter_reward
+    if outcome is not None:
+        value += MATCH_BONUS * outcome
+    return value
+
+
+class QLearner:
+    """One independent Q-table per computer role, retained across matches."""
+
+    def __init__(self):
+        self.batting = np.zeros(Q_SHAPE, dtype=np.float64)
+        self.bowling = np.zeros(Q_SHAPE, dtype=np.float64)
+        self.updates = 0
+        self.dirty = False
+
+    @property
+    def epsilon(self):
+        return max(MIN_EPSILON, INITIAL_EPSILON * DECAY ** self.updates)
+
+    def table(self, computer_bats):
+        return self.batting if computer_bats else self.bowling
+
+    def choose(self, computer_bats, state, rng):
+        if rng.random() < self.epsilon:
+            return rng.choice(ACTIONS)
+        row = self.table(computer_bats)[state]
+        best = row.max()
+        return rng.choice([i for i in ACTIONS if row[i] == best])
+
+    def update(self, computer_bats, state, action, reward, next_state):
+        # Each innings is an episode. Its last action has no future value.
+        table = self.table(computer_bats)
+        target = reward
+        if next_state is not None:
+            target += GAMMA * table[next_state].max()
+        key = state + (action,)
+        table[key] += ALPHA * (target - table[key])
+        self.updates += 1
+        self.dirty = True
+
+    def save(self, path):
+        """Write a complete archive before atomically replacing the old one."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                temp = Path(f.name)
+                np.savez(f, version=1, batting=self.batting, bowling=self.bowling,
+                         updates=self.updates)
+            os.replace(temp, path)
+            self.dirty = False
+        finally:
+            if temp is not None and temp.exists():
+                temp.unlink()
+
+    @classmethod
+    def load(cls, path):
+        model = cls()
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if data["version"].item() != 1:
+                    raise ValueError("unsupported table version")
+                steps = data["updates"].item()
+                if type(steps) is not int or steps < 0:
+                    raise ValueError("invalid training count")
+                for name in ("batting", "bowling"):
+                    values = data[name]
+                    if (values.shape != Q_SHAPE or values.dtype.kind != "f"
+                            or not np.isfinite(values).all()):
+                        raise ValueError(f"invalid {name} table")
+                    getattr(model, name)[:] = values
+                model.updates = steps
+        except FileNotFoundError:
+            pass
+        except (OSError, EOFError, ValueError, KeyError, TypeError, BadZipFile) as exc:
+            warnings.warn(f"Could not load {path} ({exc}). Starting with fresh tables.")
+            return cls()
+        return model
+
+
+class Opponent:
+    """Per-match histories only. The Hard learner can outlive this object."""
+
+    def __init__(self, level, learner, rng):
+        if level not in LEVELS:
+            raise ValueError("Unknown difficulty")
+        self.level = level
+        self.learner = learner
+        self.rng = rng
+        self.player_batting_frequency = [0] * 7
+        self.player_bowling_frequency = [0] * 7
+
+    def history(self, computer_bats):
+        if computer_bats:
+            return self.player_bowling_frequency
+        return self.player_batting_frequency
+
+    def medium_algorithm(self, computer_bats):
+        counts = self.history(computer_bats)
+        if not any(counts):
+            return self.rng.choice(ACTIONS)
+        if computer_bats:
+            # Avoid the human's common bowling numbers. Keep all choices possible.
+            # Zero borrows the bowler's value, so give it a moderate run weight.
+            weights = [runs / (1 + count) for runs, count in
+                       zip((3.5, 1, 2, 3, 4, 5, 6), counts)]
+            return self.rng.choices(ACTIONS, weights=weights, k=1)[0]
+        highest = max(counts)
+        most_common = self.rng.choice([n for n in ACTIONS if counts[n] == highest])
+        if self.rng.random() < 0.5:
+            return most_common
+        others = [n for n in ACTIONS if n != most_common]
+        return self.rng.choices(others, weights=[counts[n] + 1 for n in others], k=1)[0]
+
+    def choose(self, computer_bats, state):
+        if self.level == "Easy":
+            return self.rng.choice(ACTIONS)
+        if self.level == "Medium":
+            return self.medium_algorithm(computer_bats)
+        return self.learner.choose(computer_bats, state, self.rng)
+
+    def observe(self, computer_bats, state, action, human, runs, wicket, next_state, outcome):
+        self.history(computer_bats)[human] += 1
+        if self.level == "Hard":
+            reward = ball_reward(computer_bats, runs, wicket, outcome)
+            self.learner.update(computer_bats, state, action, reward, next_state)
+
+
+BALLS_PER_OVER = 6
+OVER_OPTIONS = (2, 5, 10)
+WICKET_OPTIONS = (1, 2, 3)
+
+
+@dataclass(frozen=True)
+class Ball:
+    player: int
+    computer: int
+    runs: int
+    wicket: bool
+
+
+@dataclass
+class Innings:
+    player_bats: bool
+    max_balls: int
+    max_wickets: int
+    target: int = 0
+    total_score: int = 0
+    balls_played: int = 0
+    wickets_lost: int = 0
+    last_ball: Ball = None
+
+    @property
+    def balls_left(self):
+        return self.max_balls - self.balls_played
+
+    @property
+    def wickets_left(self):
+        return self.max_wickets - self.wickets_lost
+
+    @property
+    def overs_text(self):
+        overs, extra_balls = divmod(self.balls_played, BALLS_PER_OVER)
+        return f"{overs}.{extra_balls}"
+
+    @property
+    def done(self):
+        return (self.balls_left <= 0 or self.wickets_left <= 0 or
+                (self.target > 0 and self.total_score >= self.target))
+
+    def state(self):
+        previous = START if self.last_ball is None else self.last_ball.player
+        need = self.target - self.total_score if self.target else None
+        return previous, situation(self.balls_left, self.wickets_left, need)
+
+    def score(self, player, computer):
+        if self.done:
+            raise RuntimeError("This innings has finished")
+        if player not in ACTIONS or computer not in ACTIONS:
+            raise ValueError("Numbers must be between 0 and 6")
+        bat, bowl = (player, computer) if self.player_bats else (computer, player)
+        wicket = bat == bowl
+        # Both zero is a wicket. Otherwise batting zero takes the bowler's value.
+        runs = 0 if wicket else (bowl if bat == 0 else bat)
+        self.total_score += runs
+        self.wickets_lost += int(wicket)
+        self.balls_played += 1
+        self.last_ball = Ball(player, computer, runs, wicket)
+        return self.last_ball
+
+
+class Match:
+    """Start after the toss. Choose the computer number before accepting input."""
+
+    def __init__(self, level, overs, wickets, player_first, learner=None, rng=None):
+        if overs not in OVER_OPTIONS or wickets not in WICKET_OPTIONS:
+            raise ValueError("Invalid match settings")
+        self.overs = overs
+        self.wickets = wickets
+        self.level = level
+        self.opponent = Opponent(level, learner if learner is not None else QLearner(),
+                                 rng if rng is not None else random.Random())
+        self.player = Innings(True, overs * BALLS_PER_OVER, wickets)
+        self.computer = Innings(False, overs * BALLS_PER_OVER, wickets)
+        self.current = self.player if player_first else self.computer
+        self.outcome = None  # +1 computer win, -1 player win, 0 draw.
+        self._prepare()
+
+    def _prepare(self):
+        self._state = self.current.state()
+        self._computer_number = self.opponent.choose(not self.current.player_bats, self._state)
+
+    def play_ball(self, player_number):
+        if self.outcome is not None:
+            raise RuntimeError("This match has finished")
+        innings = self.current
+        ball = innings.score(player_number, self._computer_number)
+        end = innings.done
+        if end and innings.target:
+            difference = self.computer.total_score - self.player.total_score
+            self.outcome = (difference > 0) - (difference < 0)
+        # One update per ball. For a match-ending ball, include the outcome in it.
+        next_state = None if end else innings.state()
+        self.opponent.observe(not innings.player_bats, self._state, ball.computer,
+                              ball.player, ball.runs, ball.wicket, next_state, self.outcome)
+        if end and self.outcome is None:
+            self.current = self.computer if innings.player_bats else self.player
+            self.current.target = innings.total_score + 1
+        if self.outcome is None:
+            self._prepare()
+        else:
+            self._computer_number = None
+        return ball
+
+
+PROFILES = ("Uniform", "High numbers", "Noisy cycle")
+SEED = 42
+
+
+def fixtures():
+    """Each profile plays all nine settings, then repeats one. Alternate openers."""
+    for i in range(10):
+        for offset, profile in enumerate(PROFILES):
+            yield (1 + i * 3 + offset, profile, OVER_OPTIONS[(i + offset) % 3],
+                   WICKET_OPTIONS[(i // 3 + offset) % 3], (i + offset) % 2 == 0)
+
+
+def player_sequence(profile, seed, length, batting):
+    """Draw the whole human sequence in advance, with no access to the AI."""
+    rng = random.Random(seed)
+    if profile == "Uniform":
+        return [rng.choice(ACTIONS) for _ in range(length)]
+    if profile == "High numbers":
+        weights = (2, 1, 1, 1, 3, 3, 5) if batting else (2, 1, 1, 1, 2, 2, 4)
+        return rng.choices(ACTIONS, weights=weights, k=length)
+    # Advance through 0..6 from a random offset. Replace 25% with a random draw.
+    start = rng.choice(ACTIONS)
+    return [(start + i) % 7 if rng.random() < 0.75 else rng.choice(ACTIONS)
+            for i in range(length)]
+
+
+def describe(side):
+    return {"runs": side.total_score, "wickets": side.wickets_lost,
+            "balls": side.balls_played, "overs": side.overs_text}
+
+
+def simulate(level, fixture, learner, seed):
+    index, profile, overs, wickets, first = fixture
+    base = seed * 10000 + index * 10
+    sequences = {bats: player_sequence(profile, base + int(bats), overs * 6, bats)
+                 for bats in (False, True)}
+    game = Match(level, overs, wickets, first, learner, random.Random(base + 2))
+    deliveries = []
+    while game.outcome is None:
+        side = game.current
+        number = sequences[side.player_bats][side.balls_played]
+        ball = game.play_ball(number)
+        deliveries.append([ball.player, ball.computer, ball.runs, int(ball.wicket)])
+    return {"match": index, "difficulty": level, "profile": profile,
+            "overs": overs, "wickets": wickets, "first": "Player" if first else "Computer",
+            "player": describe(game.player), "computer": describe(game.computer),
+            "winner": {-1: "Player", 0: "Draw", 1: "Computer"}[game.outcome],
+            "deliveries": deliveries}
+
+
+def summary(rows):
+    counts = Counter(m["winner"] for m in rows)
+    return {side: {"count": counts[side], "percent": round(100 * counts[side] / len(rows), 2)}
+            for side in ("Player", "Computer", "Draw")}
+
+
+def benchmark(seed=SEED):
+    report = {"seed": seed, "delivery_columns": ["player", "computer", "runs", "wicket"],
+              "levels": {}}
+    for level in LEVELS:
+        learner = QLearner()
+        games = [simulate(level, f, learner, seed) for f in fixtures()]
+        report["levels"][level] = {
+            "overall": summary(games),
+            "by_profile": {p: summary([m for m in games if m["profile"] == p])
+                           for p in PROFILES},
+            "q_updates": learner.updates,
+            "final_epsilon": round(learner.epsilon, 6) if level == "Hard" else None,
+            "matches": games,
+        }
+    return report
+
+
+def run_benchmark():
+    parser = argparse.ArgumentParser(description="Run 30 matches per difficulty")
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--output", type=Path, help="Optional JSON results file")
+    args = parser.parse_args()
+    results = benchmark(args.seed)
+    print(f"30 matches per difficulty, seed {args.seed}, draws included")
+    print(f"{'Level':<10}{'Player wins':>16}{'Computer wins':>18}{'Draws':>16}")
+    for level, block in results["levels"].items():
+        cells = [f"{v['count']} ({v['percent']:.2f}%)" for v in block["overall"].values()]
+        print(f"{level:<10}{cells[0]:>16}{cells[1]:>18}{cells[2]:>16}")
+    if args.output:
+        args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+
+
+def init_display():
+    global screen, width, height, font, small_font, exit_font, button_font, background_image
+    pygame.init()
+    info = pygame.display.Info()
+    screen = pygame.display.set_mode((info.current_w, info.current_h))
+    width, height = screen.get_size()
+    pygame.display.set_caption("Hand Cricket")
+    root = Path(__file__).resolve().parent
+    folders = (root / "resources", root / "Handcricket" / "resources",
+               Path.cwd() / "Handcricket" / "resources")
+
+    def resource(name):
+        return next((str(d / name) for d in folders if (d / name).is_file()), None)
+
+    def load_font(scale):
+        size = max(12, int(height * scale))
+        try:
+            return pygame.font.Font(resource("caramel.otf"), size)
+        except (OSError, pygame.error):
+            return pygame.font.Font(None, size)
+
+    font = load_font(0.09)
+    small_font = load_font(0.07)
+    button_font = load_font(0.06)
+    exit_font = load_font(0.085)
+    background_image = None
+    picture = resource("download.jpg")
+    if picture:
+        try:
+            image = pygame.image.load(picture).convert()
+            background_image = pygame.transform.smoothscale(image, (width, height))
+        except (OSError, pygame.error):
+            pass
+
+
 # Define colors globally
 WHITE = (255, 255, 255)
 BLACK = (0, 0, 0)
@@ -59,21 +424,22 @@ DARK_BLUE = (0, 0, 200)
 GRAY = (115, 147, 179)
 
 
-# Load the background image
-# Load the background image with error handling
-try:
-    background_image = pygame.image.load('Handcricket/resources/download.jpg')
-    background_image = pygame.transform.smoothscale(background_image, (width, height))
-except (pygame.error, FileNotFoundError)  as e:
-    print(f"Unable to load background image: {e}")
-    background_image = None
-
-
-
+def draw_label(text, face, center, color=BLACK, max_width=None, max_height=None):
+    """Keep long labels inside their allotted space even with the custom font."""
+    image = face.render(str(text), True, color)
+    size_x, size_y = image.get_size()
+    if not size_x or not size_y:
+        return
+    scale = min(1, (max_width or width * 0.94) / size_x,
+                (max_height or height) / size_y)
+    if scale < 1:
+        image = pygame.transform.smoothscale(
+            image, (max(1, int(size_x * scale)), max(1, int(size_y * scale))))
+    screen.blit(image, image.get_rect(center=center))
 
 
 class Button:
-    def __init__(self, rect, color, hover_color, text, text_color, callback, border_radius=20, game= None):
+    def __init__(self, rect, color, hover_color, text, text_color, callback, border_radius=20, game=None):
         self.rect = rect
         self.color = color
         self.hover_color = hover_color
@@ -92,15 +458,14 @@ class Button:
             pygame.draw.rect(screen, self.hover_color, self.rect, border_radius=self.border_radius)
         else:
             pygame.draw.rect(screen, self.color, self.rect, border_radius=self.border_radius)
-        button_text = button_font.render(self.text, True, self.text_color)
-        button_text_rect = button_text.get_rect(center=self.rect.center)
-        screen.blit(button_text, button_text_rect)
+        draw_label(self.text, button_font, self.rect.center, self.text_color,
+                   self.rect.width * 0.90, self.rect.height * 0.85)
 
     def handle_click(self, event):
-        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            # Prevent ghost click: only allow if mouse was not already down
-            if self.is_hovered():
-                self.callback()
+        if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
+                and self.rect.collidepoint(event.pos)):
+            self.callback()
+
 
 class MenuScreen:
     def __init__(self, game):
@@ -126,12 +491,10 @@ class MenuScreen:
             button.handle_click(event)
 
     def render(self):
+        screen.fill((22, 42, 68))
         if background_image:
             screen.blit(background_image, (0, 0))  # Draw the background image
-        text = font.render("Let's play Hand Cricket!", True, WHITE)
-        textpos = text.get_rect(centerx=(width // 2))
-        textpos.top = int(height * 0.08)  # 8% from the top
-        screen.blit(text, textpos)
+        draw_label("Let's play Hand Cricket!", font, (width // 2, int(height * 0.13)), WHITE)
         for button in self.buttons:
             button.draw_button(screen)
 
@@ -155,20 +518,9 @@ class EndScreen:
     def go_to_exit_confirmation_screen(self):
         self.game.previous_screen = self.game.current_screen
         self.game.current_screen = self.game.exit_confirmation_screen
-    
+
     def determine_winner(self):
-        if self.game.player_score > self.game.computer_score:
-            print(f"player score: {self.game.player_score}")
-            print(f"computer score: {self.game.computer_score}")
-            return f"Player Wins!"
-        elif self.game.player_score < self.game.computer_score:
-            print(f"player score: {self.game.player_score}")
-            print(f"computer score: {self.game.computer_score}")
-            return f"Computer Wins!"
-        else:
-            print(f"player score: {self.game.player_score}")
-            print(f"computer score: {self.game.computer_score}")
-            return f"It's a Draw!"
+        return {-1: "Player Wins!", 0: "It's a Draw!", 1: "Computer Wins!"}[self.game.match.outcome]
 
     def handle_events(self, event):
         for button in self.buttons:
@@ -176,14 +528,22 @@ class EndScreen:
 
     def render(self):
         screen.fill(WHITE)
-        result_surface = font.render(self.result_text, True, BLACK)
-        result_rect = result_surface.get_rect(center=(width // 2, height // 2 - 100))
-        screen.blit(result_surface, result_rect)
-
+        draw_label(self.result_text, font, (width // 2, int(height * 0.10)))
+        for y, name, innings in (
+            (0.20, "Player", self.game.match.player),
+            (0.28, "Computer", self.game.match.computer),
+        ):
+            summary = (f"{name}   {innings.total_score}/{innings.wickets_lost}"
+                       f"   ({innings.overs_text} overs)")
+            draw_label(summary, button_font, (width // 2, int(height * y)),
+                       max_height=height * 0.065)
+        stats = (f"Session     Wins: {self.game.player_wins}    "
+                 f"Losses: {self.game.computer_wins}    Draws: {self.game.draws}")
+        draw_label(stats, button_font, (width // 2, int(height * 0.365)),
+                   (35, 75, 125), max_height=height * 0.055)
         for button in self.buttons:
             button.draw_button(screen)
 
-        pygame.display.flip()
 
 class ExitConfirmationScreen:
     def __init__(self, game):
@@ -213,10 +573,7 @@ class ExitConfirmationScreen:
 
     def render(self):
         screen.fill(WHITE)
-        text = exit_font.render("Are you sure you want to exit?", True, BLACK)
-        textpos = text.get_rect(centerx=(width // 2))
-        textpos.top = int(height * 0.15)  # 8% from the top
-        screen.blit(text, textpos)
+        draw_label("Are you sure you want to exit?", exit_font, (width // 2, int(height * 0.18)))
         for button in self.buttons:
             button.draw_button(screen)
 
@@ -262,104 +619,104 @@ class GameScreen:
         for button in self.buttons:
             button.draw_button(screen)
 
-class SettingsScreen: 
+
+class Dropdown:
+    """A numeric selector. Its open list consumes the click that closes it."""
+
+    def __init__(self, rect, options, selected):
+        self.rect = rect
+        self.options = options
+        self.selected = selected
+        self.expanded = False
+
+    def option_rect(self, index):
+        return self.rect.move(0, (index + 1) * self.rect.height)
+
+    def select_at(self, pos):
+        for i, value in enumerate(self.options):
+            if self.option_rect(i).collidepoint(pos):
+                self.selected = value
+                break
+        self.expanded = False
+
+    def draw(self):
+        rect = self.rect
+        pygame.draw.rect(screen, (233, 240, 250), rect, border_radius=10)
+        pygame.draw.rect(screen, (51, 80, 130), rect, width=2, border_radius=10)
+        draw_label(self.selected, button_font, rect.center,
+                   max_height=rect.height * 0.8)
+        x, y = rect.right - rect.width // 8, rect.centery
+        d = max(3, min(rect.width // 18, rect.height // 7))
+        dy = -d if self.expanded else d
+        pygame.draw.polygon(screen, BLACK, [(x - d, y - dy // 2),
+                                            (x + d, y - dy // 2), (x, y + dy)])
+        if self.expanded:
+            for index, value in enumerate(self.options):
+                row = self.option_rect(index)
+                color = (205, 224, 255) if row.collidepoint(pygame.mouse.get_pos()) else WHITE
+                pygame.draw.rect(screen, color, row)
+                pygame.draw.rect(screen, GRAY, row, width=1)
+                draw_label(value, button_font, row.center, max_height=row.height * 0.8)
+
+
+class SettingsScreen:
     def __init__(self, game):
         self.game = game
-        menu_button_width = int(width * 0.33)
-        menu_button_height = int(height * 0.10)
-        menu_button_x = width // 2 - menu_button_width // 2
-
+        self.overs_dropdown = Dropdown(
+            pygame.Rect(width * 0.20, height * 0.31, width * 0.26, height * 0.085),
+            OVER_OPTIONS, game.max_overs)
+        self.wickets_dropdown = Dropdown(
+            pygame.Rect(width * 0.54, height * 0.31, width * 0.26, height * 0.085),
+            WICKET_OPTIONS, game.max_wickets)
+        self.dropdowns = (self.overs_dropdown, self.wickets_dropdown)
         self.buttons = [
-            Button(pygame.Rect(menu_button_x, int(height * 0.65), menu_button_width, menu_button_height), GREEN, DARK_GREEN, "Play", BLACK, self.to_play, game=self.game)
+            Button(pygame.Rect(width * 0.20, height * 0.76, width * 0.26, height * 0.1),
+                   (225, 231, 240), (200, 210, 225), "Back", BLACK, self.go_back),
+            Button(pygame.Rect(width * 0.54, height * 0.76, width * 0.26, height * 0.1),
+                   GREEN, DARK_GREEN, "Play", BLACK, self.to_play),
         ]
 
-        # Example dropdown for overs selection
-        dropdown_width = int(width * 0.18)
-        dropdown_height = int(height * 0.07)
-        dropdown_x = int (width * 0.60)  # Centered horizontally
-        dropdown_y = int(height * 0.40)
-        self.overs_dropdown = Dropdown(
-            pygame.Rect(dropdown_x, dropdown_y, dropdown_width, dropdown_height),
-            ["2 Overs", "5 Overs", "10 Overs"],
-            button_font
-        )
-
-        # Example dropdown for wickets selection
-        dropdown1_x = int(width * 0.60)  # Centered horizontally
-        dropdown1_y = int(height * 0.50)
-        self.wickets_dropdown = Dropdown(
-            pygame.Rect(dropdown1_x, dropdown1_y , dropdown_width, dropdown_height),
-            ["1 Wicket", "2 Wickets", "3 Wickets"],
-            button_font
-        )
+    def go_back(self):
+        self.game.current_screen = self.game.game_screen
 
     def to_play(self):
+        self.game.max_overs = self.overs_dropdown.selected
+        self.game.max_wickets = self.wickets_dropdown.selected
         self.game.current_screen = self.game.toss_screen
 
     def handle_events(self, event):
-        self.overs_dropdown.handle_event(event)
-        self.wickets_dropdown.handle_event(event)
+        if event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
+            return
+        for dropdown in self.dropdowns:
+            if dropdown.rect.collidepoint(event.pos):
+                was_open = dropdown.expanded
+                for other in self.dropdowns:
+                    other.expanded = False
+                dropdown.expanded = not was_open
+                return
+        for dropdown in self.dropdowns:
+            if dropdown.expanded:
+                dropdown.select_at(event.pos)
+                return
         for button in self.buttons:
             button.handle_click(event)
 
     def render(self):
         screen.fill(WHITE)
-        text = font.render("Select Match", True, BLACK)
-        textpos = text.get_rect(centerx=(width // 2))
-        textpos.top = int(height * 0.08)
-
-        text2 = small_font2.render("Select Overs", True, BLACK)
-        text2pos = text2.get_rect(centerx=(width * 0.30))
-        text2pos.top = int(height * 0.40)
-        screen.blit(text2, text2pos)
-
-        text3 = small_font2.render("Select Wickets", True, BLACK)
-        text3pos = text3.get_rect(centerx=(width * 0.30))
-        text3pos.top = int(height * 0.50)
-        screen.blit(text3, text3pos)
-
-        screen.blit(text, textpos)
+        draw_label("Match settings", font, (width // 2, int(height * 0.12)))
+        for name, dropdown in zip(("Overs", "Wickets"), self.dropdowns):
+            draw_label(name, small_font, (dropdown.rect.centerx, int(height * 0.25)),
+                       max_width=dropdown.rect.width, max_height=height * 0.075)
+            dropdown.draw()
+        if not any(dropdown.expanded for dropdown in self.dropdowns):
+            balls = BALLS_PER_OVER * self.overs_dropdown.selected
+            wickets = self.wickets_dropdown.selected
+            label = "wicket" if wickets == 1 else "wickets"
+            draw_label(f"{balls} balls and {wickets} {label} per innings",
+                       button_font, (width // 2, int(height * 0.55)))
         for button in self.buttons:
             button.draw_button(screen)
 
-        self.overs_dropdown.draw(screen)
-        self.wickets_dropdown.draw(screen)
-        
-
-class Dropdown:
-    def __init__(self, rect, options, font, selected_index=0):
-        self.rect = rect
-        self.options = options
-        self.font = font
-        self.selected_index = selected_index
-        self.expanded = False
-
-    def draw(self, screen):
-        # Draw main box
-        pygame.draw.rect(screen, (200, 200, 200), self.rect)
-        text = self.font.render(self.options[self.selected_index], True, (0, 0, 0))
-        screen.blit(text, text.get_rect(center=self.rect.center))
-        # Draw options if expanded
-        if self.expanded:
-            for i, option in enumerate(self.options):
-                option_rect = pygame.Rect(self.rect.x, self.rect.y + (i+1)*self.rect.height, self.rect.width, self.rect.height)
-                pygame.draw.rect(screen, (220, 220, 220), option_rect)
-                text = self.font.render(option, True, (0, 0, 0))
-                screen.blit(text, text.get_rect(center=option_rect.center))
-
-    def handle_event(self, event):
-        if event.type == pygame.MOUSEBUTTONDOWN:
-            if self.rect.collidepoint(event.pos):
-                self.expanded = not self.expanded
-            elif self.expanded:
-                for i, option in enumerate(self.options):
-                    option_rect = pygame.Rect(self.rect.x, self.rect.y + (i+1)*self.rect.height, self.rect.width, self.rect.height)
-                    if option_rect.collidepoint(event.pos):
-                        self.selected_index = i
-                        self.expanded = False
-                        break
-                else:
-                    self.expanded = False
 
 class TossScreen:
     def __init__(self, game):
@@ -397,10 +754,10 @@ class TossScreen:
             button.draw_button(screen)
 
 class BaseScreen:
-    def __init__(self, game, mode = None):
+    def __init__(self, game, mode=None):
         self.game = game
         self.mode = mode
-        # Example for a row of 7 buttons centered horizontally
+        # Seven numeric moves, shared by the toss and both innings.
         button_width = int(width * 0.07)
         button_height = int(height * 0.10)
         button_spacing = int(width * 0.025)
@@ -413,8 +770,8 @@ class BaseScreen:
                 pygame.Rect(
                     (start_x + i * (button_width + button_spacing), int(height * 0.80), button_width, button_height)
                 ),
-                GREEN,
-                DARK_GREEN,
+                YELLOW if i == 0 else GREEN,       # 0 is visually distinct (gives opponent's number)
+                DARK_YELLOW if i == 0 else DARK_GREEN,
                 str(i),
                 BLACK,
                 lambda i=i: self.number_callback(i),
@@ -423,257 +780,58 @@ class BaseScreen:
             for i in range(7)
         ]
         self.result_text = ""
-        self.congratulatory_message = ""
-        
+
     def handle_events(self, event):
-        if self.game.input_lock:
-            print("Input is locked, please wait for the next turn.")
-            return
-        
-        # Handle button clicks
         for button in self.number_buttons:
-            if event.type == pygame.MOUSEBUTTONDOWN and button.rect.collidepoint(event.pos):
-                button.handle_click(event)
-                break  # Prevent multiple button triggers
+            button.handle_click(event)
 
     def number_callback(self, number):
-
-        if self.game.input_lock:
-            print("Input is locked, please wait for the next turn.")
-            return  # Prevent further input if input is locked
-        
-        # Reset the input lock
-        self.game.input_lock = True
-
-        self.game.player_number = number
-        self.game.player_frequency[number] += 1
-
-        if self.game.difficulty == "Easy":
-            self.game.computer_number = random.randint(0, 6)
-        elif self.game.difficulty == "Medium":
-            if isinstance(self, BattingScreen):
-                self.game.computer_number = self.medium_algorithm('bowling')
-            elif isinstance(self, BowlingScreen):
-                self.game.computer_number = self.medium_algorithm('batting')
-            else :
-                self.game.computer_number = random.randint(0, 6)
-        elif self.game.difficulty == "Hard":
-            if isinstance(self, BattingScreen):
-                self.game.computer_number = self.hard_algorithm('bowling')
-            elif isinstance(self, BowlingScreen):
-                self.game.computer_number = self.hard_algorithm('batting')
-            else :
-                self.game.computer_number = random.randint(0, 6)
-
-
-        # Ensure the computer_number is valid
-        if self.game.computer_number is None:
-            print("Error: Computer number is not set correctly!")
-            self.game.computer_number = random.randint(0, 6)
-
-        # Debugging: Print the computer's number
-        print(f"Computer Number: {self.game.computer_number}")
-
-        # Ensure the computer_number is valid before updating the frequency
-        if self.game.computer_number != "":
-            self.game.computer_frequency[self.game.computer_number] += 1
-        else:
-            print("Error: Computer number is not set correctly!")
-
-        #print the frequency of the numbers chosen by player and computer
-        print(f"Player Frequency: {self.game.player_frequency}")
-        print(f"Computer Frequency: {self.game.computer_frequency}")
-        
-        # Ensure both numbers are set before calculating the result
-        if self.game.player_number != "" and self.game.computer_number != "":
-            self.calculate_result()
-
-         # Render the result text and numbers before the delay
-        self.render()
-        pygame.display.flip()
-
-        # Delay for 1 second before transitioning to the next screen
-        pygame.time.wait(1000)
-
-        self.game.input_lock = False  # Unlock input after processing the turn
-        pygame.event.clear()  # Clear the event queue to prevent any leftover events from being processed
-
-    def medium_algorithm(self, mode):
-        # Implement medium difficulty algorithm here
-        # Example: Choose a number based on the player's frequency
-        if self.game.player_frequency:
-            # Add randomness to the frequency data to break ties
-            noisy_frequency = {num: freq + random.uniform(0, 1) for num, freq in self.game.player_frequency.items()}
-            most_frequent_number = max(noisy_frequency, key=noisy_frequency.get)
-
-            if mode == "bowling":
-                # Strict 50/50 split between most frequent and other numbers
-                if random.random() < 0.5:
-                    print("Computer(bowling) chose the most frequent number")
-                    return most_frequent_number
-                else:
-                    # Choose a number that is not the most frequent one
-                    other_numbers = [num for num in range(7) if num != most_frequent_number]
-                    if other_numbers:
-                        # Add randomness to make it challenging
-                        weights = [self.game.player_frequency.get(num, 1) + 1 for num in other_numbers]
-                        print(f"Available numbers: {other_numbers}, Weights: {weights}")
-                        return random.choices(other_numbers, weights=weights, k=1)[0]
-                    # Fallback to the most frequent number if no other numbers are available
-                    print("Fallback: Computer(bowling) chose the most frequent number")
-                    return most_frequent_number
-
-            elif mode == "batting":
-                # Choose a number based on the player's frequency
-                if random.random() < 0.2:
-                    print("Computer(batting) chose the most frequent number")
-                    return most_frequent_number
-                else:
-                    # Choose a number that is not the most frequent one
-                    other_numbers = [num for num in range(7) if num != most_frequent_number]
-                    if other_numbers:
-                        # Add randomness to make it challenging
-                        weights = [self.game.player_frequency.get(num, 1) + 1 for num in other_numbers]
-                        print(f"Available numbers: {other_numbers}, Weights: {weights}")
-                        return random.choices(other_numbers, weights=weights, k=1)[0]
-                    # Fallback to the most frequent number if no other numbers are available
-                    print("Fallback: Computer(batting) chose the most frequent number")
-                    return most_frequent_number
-
-        # Fallback to a random number if no frequency data is available
-        return random.randint(0, 6)
-
-    def hard_algorithm(self, mode):
-        # Implement hard difficulty algorithm here
-        # Implement q-learning strategy here as an example of reinforcement learning
-        # Update Q-table using the Q-learning formula
-        if mode == "batting":
-            q_table = batting_q_table
-        else:
-            q_table = bowling_q_table
-
-        # Ensure the game.player_number is a valid state
-        try:
-            state = int(self.game.player_number)  # Ensure state is an integer
-        except (ValueError, TypeError):
-            print("Error: Invalid state for Q-table lookup")
-            return random.randint(0, 6)
-
-        if state < 0 or state >= len(states):
-            print("Error: Invalid state for Q-table lookup")
-            return random.randint(0, 6)
-        # Choose action based on epsilon-greedy strategy
-        if random.random() < epsilon:
-            action = random.choice(actions)
-        else:
-            max_q = np.max(q_table[state])
-            best_actions = [a for a, q in enumerate(q_table[state]) if q == max_q]
-            action = random.choice(best_actions)
-
-        next_state = action
-        if not isinstance(next_state, int) or next_state < 0 or next_state >= len(states):
-            print("Error: Invalid next state for Q-table lookup")
-            return random.randint(0, 6)
-        
-        # --- Reward logic ---
-        reward = 0
-        if mode == "batting":
-            if self.game.player_number == action:
-                reward = -10  # Out!
-            else:
-                reward = action  # Double the rewards for runs scored
-        elif mode == "bowling":
-            if self.game.player_number == action:
-                reward = 10  # Got player out!
-            else:
-                reward = -self.game.player_number  # Penalize for runs conceded
-
-        
-
-        q_table[state, action] += alpha * (reward + gamma * np.max(q_table[next_state]) - q_table[state, action])
-
-        # Track last state and action for debugging
-        self.game.last_q_state = state
-        self.game.last_q_action = action
-        self.game.last_q_mode = mode
-
-        # Debugging: Print the Q-table update
-        if mode == "batting":
-            print(f"Batting Q-table updated: {batting_q_table}")
-        else:
-            print(f"Bowling Q-table updated: {bowling_q_table}")
-        # Return the action chosen by the computer
-        return action
-
+        if self.game.input_lock or self.game.current_screen is not self:
+            return
+        self.calculate_result(number)
+        # Keep showing the completed turn, even if it changed the active screen.
+        self.game.show_turn(self)
 
     def render(self):
         self.render_player_computer_choices()
-
         for button in self.number_buttons:
             button.draw_button(screen)
 
     def render_player_computer_choices(self):
-        player_choice_text = small_font.render("Player", True, BLACK)
-        computer_choice_text = small_font.render("Computer", True, BLACK)
+        for x, label, value in zip((0.25, 0.75), ("Player", "Computer"), self.last_choices):
+            draw_label(label, small_font, (int(width * x), int(height * 0.26)),
+                       max_width=width * 0.4, max_height=height * 0.07)
+            draw_label(value, small_font, (int(width * x), int(height * 0.34)),
+                       max_height=height * 0.07)
+        color = DARK_RED if self.result_text == "Wicket!" else (0, 112, 56)
+        draw_label(self.result_text, button_font, (width // 2, int(height * 0.425)),
+                   color, max_height=height * 0.066)
 
-        player_number_text = small_font.render(f"{self.game.player_number}", True, BLACK)
-        computer_number_text = small_font.render(f"{self.game.computer_number}", True, BLACK)
-
-        player_textpos = player_choice_text.get_rect(centerx=(width // 4 - 10))
-        player_textpos.top = int(height * 0.25)  # 20% from the top
-        computer_textpos = computer_choice_text.get_rect(centerx=(3 * (width // 4)))
-        computer_textpos.top = int(height * 0.25)  # 20% from the top
-
-        player_number_textpos = player_number_text.get_rect(centerx=(width // 4 - 10))
-        player_number_textpos.top = player_textpos.bottom + int (height * 0.02)
-        computer_number_textpos = computer_number_text.get_rect(centerx=(3 * (width // 4)))
-        computer_number_textpos.top = computer_textpos.bottom + int (height * 0.02)
-
-        screen.blit(player_choice_text, player_textpos)
-        screen.blit(computer_choice_text, computer_textpos)
-        screen.blit(player_number_text, player_number_textpos)
-        screen.blit(computer_number_text, computer_number_textpos)
-
-        result_text_rendered = small_font.render(self.result_text, True, BLACK)
-        result_text_rect = result_text_rendered.get_rect(centerx=(width // 2))
-        result_text_rect.top = player_number_textpos.bottom + 50
-        screen.blit(result_text_rendered, result_text_rect)
 
 class TossDecisionScreen(BaseScreen):
     def __init__(self, game):
-        super().__init__(game, mode = "toss")
+        super().__init__(game, mode="toss")
+        # Separate RNG and no call to Opponent.observe for a toss.
+        self.toss_number = game.toss_rng.choice(ACTIONS)
+        self.last_choices = ("-", "-")
 
-    def calculate_result(self):
-        total = self.game.player_number + self.game.computer_number
-        if (total % 2 == 0 and self.game.user_choice == "Even") or (total % 2 != 0 and self.game.user_choice == "Odd"):
+    def calculate_result(self, number):
+        self.last_choices = (number, self.toss_number)
+        even = (number + self.toss_number) % 2 == 0
+        if even == (self.game.user_choice == "Even"):
             self.result_text = "Player wins the toss."
-            self.game.current_screen = self.game.bat_bowl_choice_screen  # Transition to Bat/Bowl choice screen
+            self.game.current_screen = self.game.bat_bowl_choice_screen
         else:
-            self.result_text = "Computer wins the toss."
-            self.computer_choose_bat_bowl()
-    
-    def computer_choose_bat_bowl(self):
-        # Simple logic for computer's choice, can be more complex
-        if random.choice(["Bat", "Bowl"]) == "Bat":
-            self.game.user_choice = "Bowl"  # Player will bowl if computer bats
-            self.game.current_screen = self.game.bowling_screen  # Transition to Batting screen
-            self.result_text = "Computer chose to bat first"
-            self.game.bowling_completed = True
-            print("Computer chose to bat")
-        else:
-            self.game.user_choice = "Bat"  # Player will bat if computer bowls
-            self.game.current_screen = self.game.batting_screen  # Transition to Bowling screen
-            self.result_text = "Computer chose to bowl first"
-            self.game.batting_completed = True
-            print("Computer chose to bowl")
+            player_first = self.game.toss_rng.choice((True, False))
+            self.result_text = ("Computer chose to bowl first" if player_first
+                                else "Computer chose to bat first")
+            self.game.start_match(player_first)
 
     def render(self):
         screen.fill(WHITE)
-        text = font.render("Choose a number", True, BLACK)
-        textpos = text.get_rect(centerx=(width // 2))
-        textpos.top = int(height * 0.08)  # 8% from the top
-        screen.blit(text, textpos)
+        draw_label("Choose a number", font, (width // 2, int(height * 0.12)))
         super().render()
+
 
 class BatBowlChoiceScreen:
     def __init__(self, game):
@@ -690,18 +848,10 @@ class BatBowlChoiceScreen:
         ]
 
     def choose_bat(self):
-        self.game.user_choice = "Bat"
-        # Transition to the next screen or start the game
-        self.game.current_screen = self.game.batting_screen  # Transition to Batting screen
-        self.game.batting_completed = True
-        print("User chose to bat")
+        self.game.start_match(True)
 
     def choose_bowl(self):
-        self.game.user_choice = "Bowl"
-        # Transition to the next screen or start the game
-        self.game.current_screen = self.game.bowling_screen  # Transition to Bowling screen
-        self.game.bowling_completed = True
-        print("User chose to bowl")
+        self.game.start_match(False)
 
     def handle_events(self, event):
         for button in self.buttons:
@@ -709,284 +859,204 @@ class BatBowlChoiceScreen:
 
     def render(self):
         screen.fill(WHITE)
-        text = font.render("Choose to Bat or Bowl", True, BLACK)
-        textpos = text.get_rect(centerx=(width // 2))
-        textpos.top = int(height * 0.08)  # 8% from the top
-        screen.blit(text, textpos)
+        draw_label("Choose to Bat or Bowl", font, (width // 2, int(height * 0.12)))
         for button in self.buttons:
             button.draw_button(screen)
 
-class BattingScreen(BaseScreen):
-    def __init__(self, game):
-        super().__init__(game, mode = "batting")
-        self.total_score = 0
-        self.congratulatory_message = ""  # Initialize congratulatory message
-        self.message_displayed = False # Flag to check if the congratulatory message is displayed
 
-    def calculate_result(self):
-        if self.game.player_number == self.game.computer_number:
-            self.result_text = "Player is out!"
-            self.game.player_score = self.total_score
-            self.game.computer_target_score = self.total_score + 1
-            if not self.game.bowling_completed:
-                self.game.current_screen = self.game.bowling_screen
-                self.game.bowling_completed = True
-                self.game.current_screen.mode = "bowling"
-            else:
-                self.game.player_score = self.total_score
-                print(f"user target score: {self.game.user_target_score}")
-                self.game.set_end_screen()
+class InningsScreen(BaseScreen):
+    """Display the matching innings even during the one-second handover."""
+
+    def __init__(self, game, mode):
+        super().__init__(game, mode)
+        self.player_bats = mode == "batting"
+        self.last_choices = ("-", "-")
+
+    @property
+    def innings(self):
+        return self.game.match.player if self.player_bats else self.game.match.computer
+
+    def calculate_result(self, number):
+        match = self.game.match
+        previous = self.innings.total_score
+        ball = match.play_ball(number)
+        self.last_choices = (ball.player, ball.computer)
+        if ball.wicket:
+            self.result_text = "Wicket!"
+        elif self.player_bats and self.innings.total_score // 50 > previous // 50:
+            milestone = self.innings.total_score // 50 * 50
+            self.result_text = f"Congratulations! You reached {milestone} runs!"
         else:
-            if self.game.player_number == 0:
-                self.total_score += self.game.computer_number
-            else:
-                self.total_score += self.game.player_number
-
-            # Check if the game is over and transition to the end screen
-            if self.game.bowling_completed and self.total_score >= self.game.user_target_score:
-                self.game.player_score = self.total_score
-                print(f"Player wins! Player Score: {self.total_score}")
-                self.game.set_end_screen()
-                return  # Exit the method to prevent further execution
-            
-            # Check for multiples of 50 and set congratulatory 
-            if self.total_score >= 50:
-                nearest_multiple= (self.total_score // 50) * 50
-                if nearest_multiple <= self.total_score <= nearest_multiple + 5:
-                    self.congratulatory_message = f"Congratulations! Player reached {self.total_score} runs!"
-                    self.message_displayed = True
-                    print(f"Congratulations! Player reached {self.total_score} runs!")
-                else :
-                    self.congratulatory_message = ""
-            else :
-                self.congratulatory_message = ""
-
-        print(f"Player Number: {self.game.player_number}, Computer Number: {self.game.computer_number}")
-        print(f"user Total Score: {self.total_score}")
-
-        # Calculate remaining runs and print the message once
-        if self.game.bowling_completed:
-            remaining_runs = self.game.user_target_score - self.total_score
-            if remaining_runs < 0:
-                remaining_runs = 0
-            if remaining_runs > 0:
-                print(f"User needs {remaining_runs} runs to win")
-
-
+            self.result_text = "+1 run" if ball.runs == 1 else f"+{ball.runs} runs"
+        if match.outcome is not None:
+            self.game.set_end_screen()
+        else:
+            self.game.show_innings()
 
     def render(self):
+        innings = self.innings
         screen.fill(WHITE)
-        text = font.render("Batting", True, BLACK)
-        textpos = text.get_rect(centerx=(width // 2))
-        textpos.top = int(height * 0.08)  # 8% from the top
-        screen.blit(text, textpos)
-
-        # Display the total score
-        score_text = small_font.render(f"Score: {self.total_score}", True, BLACK)
-        score_textpos = score_text.get_rect(centerx=(width // 2))
-        score_textpos.top = int(height * 0.55)  # 55% from the top
-        screen.blit(score_text, score_textpos)
-
-        # Display the congratulatory message
-        if self.congratulatory_message and self.message_displayed:
-            congrats_text = small_font2.render(self.congratulatory_message, True, RED)
-            congrats_textpos = congrats_text.get_rect(centerx=(width // 2))
-            congrats_textpos.top = int(height * 0.38)  # 65% from the top
-            screen.blit(congrats_text, congrats_textpos)
-            self.message_displayed = False
-
-        #Render the target score for second batter and dynamically updates with remainng runs
-        if self.game.bowling_completed:
-            remaining_runs = self.game.user_target_score - self.total_score
-            if remaining_runs < 0:
-                remaining_runs = 0
-            if remaining_runs > 0:
-                target_score_text = small_font2.render(f"User needs {remaining_runs} runs to win", True, BLACK)
-                target_score_textpos = target_score_text.get_rect(centerx=(width // 2))
-                target_score_textpos.top = int(height * 0.65)  # 65% from the top
-                screen.blit(target_score_text, target_score_textpos)
-
-
-        # Render other elements for batting screen
+        title = "Batting" if self.player_bats else "Bowling"
+        draw_label(title, font, (width // 2, int(height * 0.115)), max_height=height * 0.105)
+        score = (f"Score: {innings.total_score}/{innings.wickets_lost}      "
+                 f"Overs: {innings.overs_text} / {self.game.max_overs}")
+        draw_label(score, small_font, (width // 2, int(height * 0.525)),
+                   max_height=height * 0.078)
+        ball_word = "ball" if innings.balls_left == 1 else "balls"
+        wicket_word = "wicket" if innings.wickets_left == 1 else "wickets"
+        remaining = (f"{innings.balls_left} {ball_word} left      "
+                     f"{innings.wickets_left} {wicket_word} left")
+        draw_label(remaining, button_font, (width // 2, int(height * 0.61)),
+                   max_height=height * 0.064)
+        status = ""
+        if innings.target:
+            needed = max(0, innings.target - innings.total_score)
+            subject = "You need" if self.player_bats else "Computer needs"
+            unit = "run" if needed == 1 else "runs"
+            if not needed:
+                status = "Target reached!"
+            elif innings.balls_left and innings.wickets_left:
+                status = f"Target: {innings.target}      {subject} {needed} {unit} to win"
+            else:
+                status = "End of match"
+        elif innings.done:
+            status = f"End of innings      Target: {innings.total_score + 1}"
+        draw_label(status, button_font, (width // 2, int(height * 0.7)),
+                   (30, 66, 141), max_height=height * 0.07)
         super().render()
 
-class BowlingScreen(BaseScreen):
+
+class BattingScreen(InningsScreen):
     def __init__(self, game):
-        super().__init__(game, mode = "bowling")
-        self.total_score = 0
+        super().__init__(game, mode="batting")
 
-    def calculate_result(self):
-        if self.game.player_number == self.game.computer_number:
-            self.result_text = "Computer is out!"
-            self.game.computer_score = self.total_score
-            self.game.user_target_score = self.total_score + 1
-            if not self.game.batting_completed:
-                self.game.current_screen = self.game.batting_screen
-                self.game.batting_completed = True
-                self.game.current_screen.mode = "batting"
-            else:
-                self.game.computer_score = self.total_score
-                self.game.set_end_screen()
-        else:
-            if self.game.computer_number == 0:
-                self.total_score += self.game.player_number
-            else:
-                self.total_score += self.game.computer_number
-        
-            # Check if the game is over and transition to the end screen
-            if self.game.batting_completed and self.total_score >= self.game.computer_target_score:
-                self.game.computer_score = self.total_score
-                print(f"Computer wins! Computer Score: {self.total_score}")
-                self.game.set_end_screen()
-                return  # Exit the method to prevent further execution
-        
-        print(f"Player Number: {self.game.player_number}, Computer Number: {self.game.computer_number}")
-        print(f"Computer Total Score: {self.total_score}")
 
-        # Calculate remaining runs and print the message once
-        if self.game.batting_completed:
-            remaining_runs = self.game.computer_target_score - self.total_score
-            if remaining_runs < 0:
-                remaining_runs = 0
-            if remaining_runs > 0:
-                print(f"Computer needs {remaining_runs} runs to win")
+class BowlingScreen(InningsScreen):
+    def __init__(self, game):
+        super().__init__(game, mode="bowling")
 
-    def render(self):
-        screen.fill(WHITE)
-        text = font.render("Bowling", True, BLACK)
-        textpos = text.get_rect(centerx=(width // 2))
-        textpos.top = int(height * 0.08)  # 8% from the top
-        screen.blit(text, textpos)
-
-        # Display the total score
-        score_text = small_font.render(f"Score: {self.total_score}", True, BLACK)
-        score_textpos = score_text.get_rect(centerx=(width // 2))
-        score_textpos.top = int(height * 0.55)  # 55% from the top
-        screen.blit(score_text, score_textpos)
-
-        #Render the target score for second batter
-        if  self.game.batting_completed:
-            remaining_runs = self.game.computer_target_score - self.total_score
-            if remaining_runs < 0:
-                remaining_runs = 0
-            if remaining_runs > 0:
-                target_score_text = small_font2.render(f"Computer needs {remaining_runs} runs to win", True, BLACK)
-                target_score_textpos = target_score_text.get_rect(centerx=(width // 2))
-                target_score_textpos.top = int(height * 0.65)  # 60% from the top
-                screen.blit(target_score_text, target_score_textpos)
-
-        # Render other elements for bowling screen
-        super().render()
 
 class Game:
-    def __init__(self):
+    TURN_MS = 1000
+
+    def __init__(self, save_path=None):
         self.running = True
-        self.input_lock = False # Lock to prevent input during transitions
-        self.attributes()
-        self.screens()
+        self.save_path = (Path(save_path) if save_path is not None else
+                          Path.home() / ".handcricket" / "q-v1.npz")
+        self.learner = QLearner.load(self.save_path)
+        self.toss_rng = random.Random()
+        self.ai_rng = random.Random()
+        self.max_overs = OVER_OPTIONS[0]
+        self.max_wickets = WICKET_OPTIONS[0]
         self.difficulty = None
+        self.player_wins = self.computer_wins = self.draws = 0
         self.menu_screen = MenuScreen(self)
         self.game_screen = GameScreen(self)
         self.exit_confirmation_screen = ExitConfirmationScreen(self)
+        self.reset()
         self.current_screen = self.menu_screen
 
-    def attributes(self):
-        self.player_number = ""
-        self.computer_number = ""
-        self.player_score = 0
-        self.computer_score = 0
-        self.user_target_score = 0
-        self.computer_target_score = 0
-        self.user_choice = None
-        self.batting_completed = False
-        self.bowling_completed = False
+    def reset(self):
+        """Keep session counters, the chosen settings and learned values."""
+        self.match = None
         self.previous_screen = None
-
-        # Initialize frequency dictionary
-        self.player_frequency = defaultdict(int)
-        self.computer_frequency = defaultdict(int)
-
-    def screens(self):
-        self.toss_screen = TossScreen(self)
+        self.user_choice = None
+        self.feedback_screen = None
+        self.release_at = 0
         self.settings_screen = SettingsScreen(self)
+        self.toss_screen = TossScreen(self)
         self.toss_decision_screen = TossDecisionScreen(self)
         self.bat_bowl_choice_screen = BatBowlChoiceScreen(self)
         self.batting_screen = BattingScreen(self)
         self.bowling_screen = BowlingScreen(self)
         self.end_screen = None
-
-    def reset(self): #Reset the game attributes and screens
-        self.attributes()
-        self.screens()
         self.current_screen = self.toss_screen
-        self.congratulatory_message = ""  # Reset congratulatory message
 
     def difficulty_reset(self):
-        self.attributes()
-        self.screens()
+        self.reset()
         self.difficulty = None
         self.current_screen = self.game_screen
 
+    def start_match(self, player_first):
+        self.match = Match(self.difficulty, self.max_overs, self.max_wickets,
+                           player_first, self.learner, self.ai_rng)
+        self.show_innings()
+
+    def show_innings(self):
+        self.current_screen = (self.batting_screen if self.match.current.player_bats
+                               else self.bowling_screen)
+
+    def save_progress(self):
+        if self.learner.dirty:
+            try:
+                self.learner.save(self.save_path)
+            except OSError as exc:
+                warnings.warn(f"Could not save learning progress to {self.save_path}: {exc}")
+
     def set_end_screen(self):
-        # Give final reward for Hard mode
-        if self.difficulty == "Hard":
-            if hasattr(self, 'last_q_state') and hasattr(self, 'last_q_action') and hasattr(self, 'last_q_mode'):
-                if self.player_score > self.computer_score:
-                    final_reward = -10
-                elif self.player_score < self.computer_score:
-                    final_reward = 10
-                else:
-                    final_reward = 0
-                if self.last_q_mode == "batting":
-                    q_table = batting_q_table
-                else:
-                    q_table = bowling_q_table
-                q_table[self.last_q_state, self.last_q_action] += alpha * (final_reward - q_table[self.last_q_state, self.last_q_action])
-
-        # Update win counters
-        if not hasattr(self, 'player_wins'):
-            self.player_wins = 0
-        if not hasattr(self, 'computer_wins'):
-            self.computer_wins = 0
-        if not hasattr(self, 'draws'):
-            self.draws = 0
-
-        if self.player_score > self.computer_score:
+        if self.match.outcome == -1:
             self.player_wins += 1
-        elif self.player_score < self.computer_score:
+        elif self.match.outcome == 1:
             self.computer_wins += 1
         else:
             self.draws += 1
-
-        total_games = self.player_wins + self.computer_wins + self.draws
-        if total_games > 0:
-            print(f"Games played: {total_games}")
-            print(f"Player win %: {self.player_wins / total_games * 100:.2f}%")
-            print(f"Computer win %: {self.computer_wins / total_games * 100:.2f}%")
-            print(f"Draw %: {self.draws / total_games * 100:.2f}%")
-
-        # Set the end screen
+        self.save_progress()
         self.end_screen = EndScreen(self)
         self.current_screen = self.end_screen
 
+    @property
+    def input_lock(self):
+        return self.feedback_screen is not None
+
+    def show_turn(self, screen_to_show):
+        self.feedback_screen = screen_to_show
+        self.release_at = pygame.time.get_ticks() + self.TURN_MS
+
+    def update(self):
+        if self.input_lock and pygame.time.get_ticks() >= self.release_at:
+            self.feedback_screen = None
+
     def handle_events(self):
+        clicked = False
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
+                return
+            if self.input_lock:
+                continue
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if clicked:
+                    continue
+                clicked = True
             self.current_screen.handle_events(event)
 
     def render_screen(self):
-        self.current_screen.render()
+        (self.feedback_screen or self.current_screen).render()
         pygame.display.flip()
 
     def run(self):
-        while self.running:
-            self.handle_events()
-            self.render_screen()
+        clock = pygame.time.Clock()
+        try:
+            while self.running:
+                self.handle_events()
+                self.update()
+                self.render_screen()
+                clock.tick(60)
+        finally:
+            self.save_progress()
 
-# Create and run the game
-game = Game()
-game.run()
 
-# Quit Pygame
-pygame.quit()
+def main():
+    try:
+        init_display()
+        Game().run()
+    finally:
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    if "--benchmark" in sys.argv:
+        sys.argv.remove("--benchmark")
+        run_benchmark()
+    else:
+        main()
